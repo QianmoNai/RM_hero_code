@@ -1,12 +1,105 @@
-# basic_framework for DM-MC02 
+**English** | [简体中文](README.zh-CN.md)
 
-为福州大学浮舟湿地战队旧英雄兵种上层板设计。（现已停止维护）
+# basic_framework for DM-MC02
 
-联系方式：QQ 2275012286
+> **No longer maintained.** This repository is the older upper-board firmware for the hero robot of Fuzhou University's Fuzhou Wetland (浮舟湿地) RoboMaster team. It is kept as a reference snapshot.
 
-以下是原来的框架说明：
+**Contact:** QQ 2275012286
 
-------
+[What this repository is](#what-this-repository-is) · [Checked-in firmware](#checked-in-firmware) · [Layout and build](#layout-and-build) · [Inherited YueLu guide](#inherited-framework-documentation) · [简体中文](README.zh-CN.md)
+
+## What this repository is
+
+This tree is firmware for the DM-MC02 board. The CubeMX project is `Basic_Framework_MC02.ioc`, the MCU is **STM32H723VGT6** (Cortex-M7, CubeMX CPU clock 480 MHz), and the makefile target is `Basic_Framework_MC02`.
+
+It comes from the Hunan University YueLu 2022/2023 EC `basic_framework`. The checked-in application role is the gimbal board: `application/robot_def.h` defines `GIMBAL_BOARD` and `ROBOT_HERO`. `ONE_BOARD` and `CHASSIS_BOARD` are commented out, so `RobotInit()` starts the command, gimbal, and shoot applications. Chassis commands leave this board over CAN. The chassis sources remain in `application/chassis/` and on the makefile source list; `RobotInit()` does not call `ChassisInit()` in this configuration.
+
+The text from [Inherited framework documentation](#inherited-framework-documentation) through the end of this file is the original YueLu README, in Chinese and unchanged. It describes that upstream framework, including its STM32F407 RoboMaster C-board infantry example, its `app/` and `Src/main.c` paths, and its links to [HNUYueLuRM/basic_framework](https://github.com/HNUYueLuRM/basic_framework). This repository's files live under `Core/` and `application/`. The same Chinese introduction and the same upstream text are in [README.zh-CN.md](README.zh-CN.md).
+
+## Checked-in firmware
+
+`VISION_USE_VCP` is defined, so `VisionInit` uses the USB CDC device. The `&huart9` argument passed from `RobotCMDInit` is unused in that build. `VISION_USE_UART` is commented out. CubeMX still initializes UART9 at 115200 8N1 on PD14/PD15.
+
+### Buses and links
+
+| Link | Where it is set | Role in this configuration |
+| --- | --- | --- |
+| FDCAN1, FDCAN2, FDCAN3 | `Core/Src/fdcan.c` | Classic CAN at 1 Mbit/s. HSE is 24 MHz, PLL1Q is 120 MHz and is the FDCAN kernel clock, the nominal prescaler is 3, and each bit is 1+29+10 time quanta. Pins: FDCAN1 PD0/PD1, FDCAN2 PB5/PB6, FDCAN3 PD12/PD13. `bsp/can/bsp_can.h` selects `FDCAN` and aliases `hcan1`–`hcan3` to `hfdcan1`–`hfdcan3`. |
+| Gimbal-to-chassis CAN | `application/cmd/robot_cmd.c`, FDCAN2, TX `0x06`, RX `0x05` | Sends `Chassis_Ctrl_Cmd_s` and receives `Chassis_Upload_Data_s`. The large-yaw motor below is on this same controller. |
+| UART5 | 100000 baud, 9-bit, even parity, RX, PC12/PD2 | DT7/DBUS-style remote, `RemoteControlInit(&huart5)`. |
+| USART1 | 921600 8N1, PA9/PA10 | Image-transmission remote, `TransferImageInit(&huart1)`. `modules/remote/transfer_image.h` expects 21-byte frames with SOF `0xA9 0x53`. |
+| USB CDC | `USB_DEVICE/`, selected by `VISION_USE_VCP` | Vision link. Packets use the seasky helpers in `modules/master_machine`. `VisionSend()` runs from the INS task and from `RobotCMDTask`. |
+| SPI2 BMI088 | `INS_Init` calls `BMI088Init(&hspi2, 1)` and waits until it returns no error | The attitude EKF in `INS_Task` reads this BMI088. TIM3 channel 4 is the heater PWM. |
+
+Each `INS_Task` pass also calls `IMU_RequestData(&hfdcan3, 0x01, 3)`. The `IMU_UpdateData` calls in `bsp/can/bsp_can.c` and `Core/Src/main.c` are commented out, so the attitude solution in this tree is the BMI088 EKF. FDCAN3 is the controller used by the friction-wheel motors.
+
+### Motors started on the gimbal board
+
+Names are the init objects in `application/gimbal/gimbal.c` and `application/shoot/shoot.c`. `set_zero` and `no_set_zero` are values of `Motor_Type_e` in `modules/motor/motor_def.h`.
+
+| Init object | Type field | Bus | TX id | RX id |
+| --- | --- | --- | --- | --- |
+| `dm4310_pitch` | `no_set_zero` | FDCAN1 | 6 | 16 |
+| `dm4310_yaw1` (small yaw) | `no_set_zero` | FDCAN1 | 7 | 17 |
+| `dm8006_yaw2` (large yaw) | `no_set_zero` | FDCAN2 | 8 | 18 |
+| `dm4310_loader` | `set_zero` | FDCAN1 | 5 | 15 |
+| `friction_l` | `M3508` | FDCAN3 | 1 | `0x201`, from `rx_id = 0x200 + tx_id` in `MotorSenderGrouping` |
+| `friction_r` | `M3508` | FDCAN3 | 8 | `0x208`, from `rx_id = 0x200 + tx_id` in `MotorSenderGrouping` |
+
+The large-yaw feedback source is `BM1088_FEED`. The GM6020 yaw and pitch inits, and the M2006 loader init, are left commented out in those files.
+
+### Tasks
+
+`application/robot_task.h` creates five FreeRTOS threads:
+
+| Thread | Delay in the loop | Work |
+| --- | --- | --- |
+| INS | `osDelay(1)` | `INS_Task`, then `VisionSend()` |
+| Motor | `osDelay(1)` | `MotorControlTask` |
+| Daemon | `osDelay(10)` | `DaemonTask` and `BuzzerTask` |
+| Robot | `osDelay(4)` | `RobotTask`: command, gimbal, and shoot while `GIMBAL_BOARD` is set |
+| UI | `osDelay(1)` | The referee drawing calls in the loop are commented out |
+
+### Command path
+
+`RobotCMDTask` reads the UART5 remote and the USART1 image remote. When the image-link switch is nonzero and `remote_flag == 2`, stick fields are copied from the image remote. Mouse and keyboard fields are copied from the image remote when both pointers are set. The left switch selects `RemoteControlSet` (down) or `MouseKeySet` (up). The right switch selects chassis follow, rotate, or no-follow, and sets the gimbal mode to `GIMBAL_GYRO_MODE`. A right-switch value of 0 selects chassis and gimbal zero-force and turns shoot off.
+
+`shoot.c` includes `servo_motor.h` and does not call the servo API. The stick-path comments still mark the magazine-lid servo as unfinished. Values in `robot_def.h` are the constants this tree compiles. The comment on `YAW_CHASSIS_ALIGN_ECD` still says 步兵二.
+
+## Layout and build
+
+```text
+application/     cmd, gimbal, shoot, and chassis sources; robot_def.h selects the board
+bsp/             board support. The CAN build is FDCAN
+modules/         motors, BMI088 / INS, remote, seasky vision, referee, and other modules
+Core/            CubeMX startup, HAL init, FreeRTOS, clocks, and pins. main is Core/Src/main.c
+USB_DEVICE/      USB CDC
+Drivers/         STM32H7 HAL and CMSIS
+.Doc/            inherited YueLu notes, in Chinese
+Makefile         GCC build, target Basic_Framework_MC02
+```
+
+`.Doc/` contains `Bug_Report.md`, `TODO.md`, `VSCode+Ozone使用方法.md`, `合理地进行PID参数整定.md`, `如何定位bug.md`, `必须做&禁止做.md`, `架构介绍与开发指南.md`, `版本更替.md`, and `让VSCode成为更称手的IDE.md`. The notes under `modules/`, `bsp/`, and `application/` are the inherited Chinese module documents. `modules/master_machine/湖南大学RoboMaster电控组通信协议.md` is the inherited vision-protocol note.
+
+The makefile is the CubeMX GCC build for this board:
+
+```bash
+make
+```
+
+It needs `arm-none-eabi-gcc` and writes `build/Basic_Framework_MC02.elf`, `.hex`, and `.bin`. `LDSCRIPT` is `STM32H723XG_FLASH.ld`. `STM32H723VGTx_FLASH.ld` is also in the repository root. `openocd.cfg` loads the ST-Link interface and `target/stm32h7x.cfg`.
+
+`.vscode/tasks.json` contains an STM32-for-VSCode build/flash task and a `cmake --preset Debug` task. This repository has no root `CMakeLists.txt`. `STM32-for-VSCode.config.yaml` sets `ldscript: stm32h723vgtx_flash.ld`. The tree has no `.github` workflow.
+
+## License
+
+[MIT License](LICENSE). Copyright (c) 2024 LitzJ.
+
+The inherited text below keeps the YueLu upstream notice, repository links, and acknowledgements.
+
+## Inherited framework documentation
+
+Original YueLu 2022/2023 EC `basic_framework` README, unchanged. The Chinese project introduction that used to sit above it is in [README.zh-CN.md](README.zh-CN.md).
 
 # YueLu2022/2023 EC basic_framework-dev
 湖南大学RoboMaster跃鹿战队2022-2023电控通用嵌入式框架。
